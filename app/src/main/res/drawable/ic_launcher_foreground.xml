@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Soft drop shadow behind photo frame -->
+    <path
+        android:fillColor="#30001824"
+        android:pathData="M31,32 L73,32 A6,6 0 0,1 79,38 L79,71 A6,6 0 0,1 73,77 L31,77 A6,6 0 0,1 25,71 L25,38 A6,6 0 0,1 31,32 Z" />
+
+    <!-- Main photo card (white rounded rectangle) -->
+    <path
+        android:fillColor="#F8FCFF"
+        android:pathData="M30,29 L72,29 A6,6 0 0,1 78,35 L78,68 A6,6 0 0,1 72,74 L30,74 A6,6 0 0,1 24,68 L24,35 A6,6 0 0,1 30,29 Z" />
+
+    <!-- Inner sky area of the photo -->
+    <path
+        android:fillColor="#CFEAFD"
+        android:pathData="M31,34 L71,34 A2.5,2.5 0 0,1 73.5,36.5 L73.5,64.5 A2.5,2.5 0 0,1 71,67 L31,67 A2.5,2.5 0 0,1 28.5,64.5 L28.5,36.5 A2.5,2.5 0 0,1 31,34 Z" />
+
+    <!-- Sun inside photo -->
+    <path
+        android:fillColor="#FFB74D"
+        android:pathData="M41.5,40 A4.2,4.2 0 1,0 41.5,48.4 A4.2,4.2 0 1,0 41.5,40 Z" />
+
+    <!-- Back mountain -->
+    <path
+        android:fillColor="#4898BC"
+        android:pathData="M28.5,67 L28.5,58 L41,47 L53.5,59 L62,51 L73.5,62 L73.5,67 Z" />
+
+    <!-- Front mountain -->
+    <path
+        android:fillColor="#00506E"
+        android:pathData="M28.5,67 L46,53 L60,67 Z" />
+
+    <!-- Clock badge outer cutout ring -->
+    <path
+        android:fillColor="#004C69"
+        android:pathData="M71,52 A18,18 0 1,0 71,88 A18,18 0 1,0 71,52 Z" />
+
+    <!-- Clock badge amber-gold face -->
+    <path
+        android:fillColor="#FFB300"
+        android:pathData="M71,55 A15,15 0 1,0 71,85 A15,15 0 1,0 71,55 Z" />
+
+    <!-- Inner subtle light circle -->
+    <path
+        android:fillColor="#FFF8E1"
+        android:pathData="M71,58.5 A11.5,11.5 0 1,0 71,81.5 A11.5,11.5 0 1,0 71,58.5 Z" />
+
+    <!-- Clock hands (hour + minute) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M71,63 L71,70 L76.5,73"
+        android:strokeColor="#003B56"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.8" />
+
+    <!-- Center pivot dot -->
+    <path
+        android:fillColor="#003B56"
+        android:pathData="M71,68.2 A1.8,1.8 0 1,0 71,71.8 A1.8,1.8 0 1,0 71,68.2 Z" />
+
+    <!-- Small rewind arrow arc at top-left of clock -->
+    <path
+        android:fillColor="#003B56"
+        android:pathData="M61.2,63.2 L65.4,62.3 L63.2,66.2 Z" />
+</vector>
