@@ -1,6 +1,8 @@
 package com.fechafoto.app.model
 
 import android.net.Uri
+import android.os.Environment
+import java.io.File
 import java.time.ZonedDateTime
 
 data class SelectedPhoto(
@@ -11,6 +13,30 @@ data class SelectedPhoto(
     val originalDateTaken: ZonedDateTime?,
     val cameraModel: String? = null,
     val willConvertToJpeg: Boolean = false,
+)
+
+enum class DestinationFolder(
+    val label: String,
+    val relativePath: String,
+    val displayPath: String,
+) {
+    METAFOTO(
+        label = "MetaFoto",
+        relativePath = "${Environment.DIRECTORY_PICTURES}/MetaFoto",
+        displayPath = "Imágenes / MetaFoto",
+    ),
+    CAMERA(
+        label = "Cámara (DCIM)",
+        relativePath = "${Environment.DIRECTORY_DCIM}/Camera",
+        displayPath = "DCIM / Camera",
+    ),
+}
+
+data class StorageTarget(
+    val volumeName: String,
+    val label: String,
+    val isRemovable: Boolean,
+    val rootDirectory: File?,
 )
 
 enum class BatchDateMode(
@@ -49,6 +75,7 @@ data class SavePhotoResult(
     val savedFileName: String?,
     val appliedDateTime: ZonedDateTime,
     val convertedToJpeg: Boolean = false,
+    val fileTimestampSynced: Boolean = false,
     val errorMessage: String? = null,
 ) {
     val isSuccess: Boolean

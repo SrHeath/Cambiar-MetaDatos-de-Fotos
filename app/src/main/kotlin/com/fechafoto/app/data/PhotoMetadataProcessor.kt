@@ -10,26 +10,116 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.storage.StorageManager
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.exifinterface.media.ExifInterface
+import com.fechafoto.app.model.DestinationFolder
 import com.fechafoto.app.model.SavePhotoResult
 import com.fechafoto.app.model.SelectedPhoto
+import com.fechafoto.app.model.StorageTarget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.attribute.FileTime
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 class PhotoMetadataProcessor(
     private val context: Context,
 ) {
     private val contentResolver = context.contentResolver
+
+    fun hasAllFilesAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+    }
+
+    fun getAvailableStorageTargets(): List<StorageTarget> {
+        val targets = mutableListOf<StorageTarget>()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val storageManager = context.getSystemService(StorageManager::class.java)
+            val storageVolumes = storageManager?.storageVolumes.orEmpty()
+            val externalVolumes = runCatching {
+                MediaStore.getExternalVolumeNames(context)
+            }.getOrElse { setOf(MediaStore.VOLUME_EXTERNAL_PRIMARY) }
+
+            val primaryRoot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                storageVolumes.firstOrNull { it.isPrimary }?.directory
+            } else {
+                @Suppress("DEPRECATION")
+                Environment.getExternalStorageDirectory()
+            }
+
+            targets.add(
+                StorageTarget(
+                    volumeName = MediaStore.VOLUME_EXTERNAL_PRIMARY,
+                    label = "Almacenamiento interno",
+                    isRemovable = false,
+                    rootDirectory = primaryRoot,
+                ),
+            )
+
+            externalVolumes
+                .filter { it != MediaStore.VOLUME_EXTERNAL_PRIMARY }
+                .sorted()
+                .forEach { volumeName ->
+                    val matchedVolume = storageVolumes.firstOrNull { vol ->
+                        val mediaName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            vol.mediaStoreVolumeName
+                        } else {
+                            null
+                        }
+                        mediaName.equals(volumeName, ignoreCase = true) ||
+                            vol.uuid.equals(volumeName, ignoreCase = true)
+                    }
+                    val rootDir = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        matchedVolume?.directory
+                    } else {
+                        null
+                    }
+                    val rawDesc = matchedVolume?.getDescription(context)?.trim().orEmpty()
+                    val label = when {
+                        rawDesc.isNotEmpty() -> rawDesc
+                        else -> "Tarjeta SD ($volumeName)"
+                    }
+                    targets.add(
+                        StorageTarget(
+                            volumeName = volumeName,
+                            label = label,
+                            isRemovable = matchedVolume?.isRemovable ?: true,
+                            rootDirectory = rootDir,
+                        ),
+                    )
+                }
+        } else {
+            @Suppress("DEPRECATION")
+            val primaryRoot = Environment.getExternalStorageDirectory()
+            targets.add(
+                StorageTarget(
+                    volumeName = PRIMARY_LEGACY_VOLUME,
+                    label = "Almacenamiento interno",
+                    isRemovable = false,
+                    rootDirectory = primaryRoot,
+                ),
+            )
+        }
+
+        return targets
+    }
 
     suspend fun inspectPhotos(uris: List<Uri>): List<SelectedPhoto> = withContext(Dispatchers.IO) {
         uris.map { uri -> inspectSinglePhoto(uri) }
@@ -100,9 +190,11 @@ class PhotoMetadataProcessor(
         photos: List<SelectedPhoto>,
         targetDates: List<ZonedDateTime>,
         renameWithNewDate: Boolean,
-        albumFolderName: String = DEFAULT_ALBUM_FOLDER,
+        destinationFolder: DestinationFolder = DestinationFolder.METAFOTO,
+        storageTarget: StorageTarget? = null,
         onProgress: (completed: Int, total: Int) -> Unit = { _, _ -> },
     ): List<SavePhotoResult> = withContext(Dispatchers.IO) {
+        val resolvedStorage = storageTarget ?: getAvailableStorageTargets().first()
         val results = mutableListOf<SavePhotoResult>()
         val total = photos.size
 
@@ -114,7 +206,8 @@ class PhotoMetadataProcessor(
                 photo = photo,
                 targetDateTime = targetDate,
                 renameWithNewDate = renameWithNewDate,
-                albumFolderName = albumFolderName,
+                destinationFolder = destinationFolder,
+                storageTarget = resolvedStorage,
                 index = index,
                 totalCount = total,
             )
@@ -129,7 +222,8 @@ class PhotoMetadataProcessor(
         photo: SelectedPhoto,
         targetDateTime: ZonedDateTime,
         renameWithNewDate: Boolean,
-        albumFolderName: String,
+        destinationFolder: DestinationFolder,
+        storageTarget: StorageTarget,
         index: Int,
         totalCount: Int,
     ): SavePhotoResult {
@@ -151,7 +245,6 @@ class PhotoMetadataProcessor(
                 try {
                     writeExifDateTags(candidate, targetDateTime)
                 } catch (_: Exception) {
-                    // Fallback: some PNG/WebP variants reject in-place EXIF writes; convert to high-quality JPEG.
                     val fallbackJpeg = File(tempDir, "conv_${tempToken}.jpg")
                     convertToJpegPreservingMetadata(photo.uri, fallbackJpeg)
                     writeExifDateTags(fallbackJpeg, targetDateTime)
@@ -173,7 +266,7 @@ class PhotoMetadataProcessor(
 
             val finalTempFile = requireNotNull(workingFile) { "No se pudo preparar el archivo temporal." }
             val epochMillis = targetDateTime.toInstant().toEpochMilli()
-            finalTempFile.setLastModified(epochMillis)
+            applyFileLastModified(finalTempFile, epochMillis)
 
             val outputFileName = DateTimeCalculator.buildOutputFileName(
                 originalName = photo.displayName,
@@ -184,21 +277,23 @@ class PhotoMetadataProcessor(
                 totalCount = totalCount,
             )
 
-            val savedUri = saveFileToGallery(
+            val savedOutput = saveFileToDestination(
                 sourceFile = finalTempFile,
                 fileName = outputFileName,
                 mimeType = outputMimeType,
-                albumFolderName = albumFolderName,
+                destinationFolder = destinationFolder,
+                storageTarget = storageTarget,
                 epochMillis = epochMillis,
             )
 
             SavePhotoResult(
                 sourceUri = photo.uri,
                 sourceName = photo.displayName,
-                savedUri = savedUri,
-                savedFileName = outputFileName,
+                savedUri = savedOutput.uri,
+                savedFileName = savedOutput.finalFileName,
                 appliedDateTime = targetDateTime,
                 convertedToJpeg = convertedToJpeg,
+                fileTimestampSynced = savedOutput.fileTimestampSynced,
             )
         } catch (e: Exception) {
             SavePhotoResult(
@@ -208,11 +303,245 @@ class PhotoMetadataProcessor(
                 savedFileName = null,
                 appliedDateTime = targetDateTime,
                 convertedToJpeg = convertedToJpeg,
+                fileTimestampSynced = false,
                 errorMessage = e.localizedMessage ?: "Error al guardar la copia",
             )
         } finally {
             workingFile?.delete()
         }
+    }
+
+    private data class SavedFileOutcome(
+        val uri: Uri,
+        val finalFileName: String,
+        val fileTimestampSynced: Boolean,
+    )
+
+    private fun saveFileToDestination(
+        sourceFile: File,
+        fileName: String,
+        mimeType: String,
+        destinationFolder: DestinationFolder,
+        storageTarget: StorageTarget,
+        epochMillis: Long,
+    ): SavedFileOutcome {
+        // Path A: Direct filesystem write when permitted (Android 8-9 or Android 11+ with All Files Access).
+        // This gives the highest reliability for setting filesystem mtime so File Managers also show the new date.
+        val canTryDirectFileWrite = (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager())
+
+        if (canTryDirectFileWrite && storageTarget.rootDirectory != null) {
+            val directOutcome = runCatching {
+                saveViaDirectFile(
+                    sourceFile = sourceFile,
+                    fileName = fileName,
+                    mimeType = mimeType,
+                    rootDirectory = storageTarget.rootDirectory,
+                    relativePath = destinationFolder.relativePath,
+                    epochMillis = epochMillis,
+                )
+            }.getOrNull()
+
+            if (directOutcome != null) {
+                return directOutcome
+            }
+        }
+
+        // Path B: Scoped MediaStore insert directly onto the chosen volume (Internal or SD Card) and folder.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return saveViaMediaStore(
+                sourceFile = sourceFile,
+                fileName = fileName,
+                mimeType = mimeType,
+                volumeName = storageTarget.volumeName,
+                relativePath = destinationFolder.relativePath,
+                epochMillis = epochMillis,
+            )
+        }
+
+        throw IOException("No se pudo guardar en la ubicación seleccionada.")
+    }
+
+    private fun saveViaDirectFile(
+        sourceFile: File,
+        fileName: String,
+        mimeType: String,
+        rootDirectory: File,
+        relativePath: String,
+        epochMillis: Long,
+    ): SavedFileOutcome {
+        val targetDir = File(rootDirectory, relativePath)
+        if (!targetDir.exists() && !targetDir.mkdirs()) {
+            throw IOException("No se pudo crear la carpeta $relativePath.")
+        }
+
+        val destFile = resolveUniqueFile(targetDir, fileName)
+        sourceFile.inputStream().use { input ->
+            FileOutputStream(destFile).use { output ->
+                input.copyTo(output)
+                output.flush()
+            }
+        }
+
+        val mtimeSynced = applyFileLastModified(destFile, epochMillis)
+        val scannedUri = scanFileBlocking(destFile.absolutePath, mimeType)
+
+        if (scannedUri != null) {
+            runCatching {
+                val epochSeconds = epochMillis / 1000L
+                val updateValues = ContentValues().apply {
+                    put(MediaStore.Images.Media.DATE_TAKEN, epochMillis)
+                    put(MediaStore.Images.Media.DATE_MODIFIED, epochSeconds)
+                }
+                contentResolver.update(scannedUri, updateValues, null, null)
+            }
+        }
+
+        // Re-apply mtime once more in case scanner touched metadata, then verify
+        val finalSynced = if (mtimeSynced) {
+            verifyTimestampMatches(destFile, epochMillis) || applyFileLastModified(destFile, epochMillis)
+        } else {
+            false
+        }
+
+        return SavedFileOutcome(
+            uri = scannedUri ?: Uri.fromFile(destFile),
+            finalFileName = destFile.name,
+            fileTimestampSynced = finalSynced,
+        )
+    }
+
+    private fun saveViaMediaStore(
+        sourceFile: File,
+        fileName: String,
+        mimeType: String,
+        volumeName: String,
+        relativePath: String,
+        epochMillis: Long,
+    ): SavedFileOutcome {
+        val epochSeconds = epochMillis / 1000L
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+            put(MediaStore.Images.Media.RELATIVE_PATH, relativePath)
+            put(MediaStore.Images.Media.DATE_TAKEN, epochMillis)
+            put(MediaStore.Images.Media.DATE_MODIFIED, epochSeconds)
+            put(MediaStore.Images.Media.DATE_ADDED, epochSeconds)
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+
+        val collection = MediaStore.Images.Media.getContentUri(volumeName)
+        val destUri = contentResolver.insert(collection, values)
+            ?: throw IOException("No se pudo crear la copia en la galería.")
+
+        try {
+            val outStream = contentResolver.openOutputStream(destUri)
+                ?: throw IOException("No se pudo escribir la copia en la galería.")
+            outStream.use { out ->
+                sourceFile.inputStream().use { input ->
+                    input.copyTo(out)
+                }
+                out.flush()
+            }
+
+            val finalizeValues = ContentValues().apply {
+                put(MediaStore.Images.Media.IS_PENDING, 0)
+                put(MediaStore.Images.Media.DATE_TAKEN, epochMillis)
+                put(MediaStore.Images.Media.DATE_MODIFIED, epochSeconds)
+                put(MediaStore.Images.Media.DATE_ADDED, epochSeconds)
+            }
+            contentResolver.update(destUri, finalizeValues, null, null)
+
+            val filePath = queryDataPath(destUri)
+            var mtimeSynced = false
+            if (filePath != null) {
+                val file = File(filePath)
+                if (file.exists()) {
+                    mtimeSynced = applyFileLastModified(file, epochMillis)
+                    if (mtimeSynced) {
+                        scanFileBlocking(filePath, mimeType)
+                    }
+                }
+            }
+
+            val actualName = queryDisplayName(destUri) ?: fileName
+            return SavedFileOutcome(
+                uri = destUri,
+                finalFileName = actualName,
+                fileTimestampSynced = mtimeSynced,
+            )
+        } catch (e: Exception) {
+            runCatching { contentResolver.delete(destUri, null, null) }
+            throw e
+        }
+    }
+
+    private fun applyFileLastModified(file: File, epochMillis: Long): Boolean {
+        runCatching {
+            Files.setLastModifiedTime(file.toPath(), FileTime.fromMillis(epochMillis))
+        }
+        if (verifyTimestampMatches(file, epochMillis)) {
+            return true
+        }
+        runCatching {
+            file.setLastModified(epochMillis)
+        }
+        return verifyTimestampMatches(file, epochMillis)
+    }
+
+    private fun verifyTimestampMatches(file: File, expectedEpochMillis: Long): Boolean {
+        val actual = runCatching { file.lastModified() }.getOrDefault(0L)
+        // FAT32/exFAT has 2-second timestamp granularity, so allow a 5-second tolerance
+        return actual > 0L && abs(actual - expectedEpochMillis) <= 5_000L
+    }
+
+    private fun scanFileBlocking(path: String, mimeType: String): Uri? {
+        val latch = CountDownLatch(1)
+        var scannedUri: Uri? = null
+        MediaScannerConnection.scanFile(
+            context,
+            arrayOf(path),
+            arrayOf(mimeType),
+        ) { _, uri ->
+            scannedUri = uri
+            latch.countDown()
+        }
+        runCatching { latch.await(3, TimeUnit.SECONDS) }
+        return scannedUri
+    }
+
+    private fun queryDataPath(uri: Uri): String? {
+        return runCatching {
+            @Suppress("DEPRECATION")
+            val projection = arrayOf(MediaStore.Images.Media.DATA)
+            contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(MediaStore.Images.Media.DATA)
+                    if (idx >= 0 && !cursor.isNull(idx)) cursor.getString(idx) else null
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        return runCatching {
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && !cursor.isNull(idx)) cursor.getString(idx) else null
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
     }
 
     private fun copyUriToFile(uri: Uri, destination: File) {
@@ -337,7 +666,6 @@ class PhotoMetadataProcessor(
         exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME_DIGITIZED, "000")
         exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME, "000")
 
-        // Keep GPS timestamps aligned if the photo already contained GPS metadata
         val hasGpsDate = !exif.getAttribute(ExifInterface.TAG_GPS_DATESTAMP).isNullOrBlank()
         val hasGpsTime = !exif.getAttribute(ExifInterface.TAG_GPS_TIMESTAMP).isNullOrBlank()
         if (hasGpsDate || hasGpsTime) {
@@ -352,118 +680,6 @@ class PhotoMetadataProcessor(
         }
 
         exif.saveAttributes()
-    }
-
-    private fun saveFileToGallery(
-        sourceFile: File,
-        fileName: String,
-        mimeType: String,
-        albumFolderName: String,
-        epochMillis: Long,
-    ): Uri {
-        val epochSeconds = epochMillis / 1000L
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val relativePath = "${Environment.DIRECTORY_PICTURES}/$albumFolderName"
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                put(MediaStore.Images.Media.MIME_TYPE, mimeType)
-                put(MediaStore.Images.Media.RELATIVE_PATH, relativePath)
-                put(MediaStore.Images.Media.DATE_TAKEN, epochMillis)
-                put(MediaStore.Images.Media.DATE_MODIFIED, epochSeconds)
-                put(MediaStore.Images.Media.DATE_ADDED, epochSeconds)
-                put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
-
-            val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            val destUri = contentResolver.insert(collection, values)
-                ?: throw IOException("No se pudo crear la copia en la galería.")
-
-            try {
-                val outStream = contentResolver.openOutputStream(destUri)
-                    ?: throw IOException("No se pudo escribir la copia en la galería.")
-                outStream.use { out ->
-                    sourceFile.inputStream().use { input ->
-                        input.copyTo(out)
-                    }
-                    out.flush()
-                }
-
-                val finalizeValues = ContentValues().apply {
-                    put(MediaStore.Images.Media.IS_PENDING, 0)
-                    put(MediaStore.Images.Media.DATE_TAKEN, epochMillis)
-                    put(MediaStore.Images.Media.DATE_MODIFIED, epochSeconds)
-                    put(MediaStore.Images.Media.DATE_ADDED, epochSeconds)
-                }
-                contentResolver.update(destUri, finalizeValues, null, null)
-
-                // Best-effort sync of filesystem mtime on API 30+ where owned MediaStore paths are writable
-                bestEffortSyncFileTimestamp(destUri, mimeType, epochMillis)
-
-                return destUri
-            } catch (e: Exception) {
-                runCatching { contentResolver.delete(destUri, null, null) }
-                throw e
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-            val albumDir = File(picturesDir, albumFolderName).apply { mkdirs() }
-            val destFile = resolveUniqueFile(albumDir, fileName)
-
-            sourceFile.inputStream().use { input ->
-                FileOutputStream(destFile).use { output ->
-                    input.copyTo(output)
-                    output.flush()
-                }
-            }
-            destFile.setLastModified(epochMillis)
-
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, destFile.name)
-                put(MediaStore.Images.Media.MIME_TYPE, mimeType)
-                @Suppress("DEPRECATION")
-                put(MediaStore.Images.Media.DATA, destFile.absolutePath)
-                put(MediaStore.Images.Media.DATE_TAKEN, epochMillis)
-                put(MediaStore.Images.Media.DATE_MODIFIED, epochSeconds)
-                put(MediaStore.Images.Media.DATE_ADDED, epochSeconds)
-            }
-            val insertedUri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: Uri.fromFile(destFile)
-
-            MediaScannerConnection.scanFile(
-                context,
-                arrayOf(destFile.absolutePath),
-                arrayOf(mimeType),
-                null,
-            )
-
-            return insertedUri
-        }
-    }
-
-    private fun bestEffortSyncFileTimestamp(destUri: Uri, mimeType: String, epochMillis: Long) {
-        runCatching {
-            @Suppress("DEPRECATION")
-            val projection = arrayOf(MediaStore.Images.Media.DATA)
-            contentResolver.query(destUri, projection, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val dataIdx = cursor.getColumnIndex(MediaStore.Images.Media.DATA)
-                    if (dataIdx >= 0 && !cursor.isNull(dataIdx)) {
-                        val path = cursor.getString(dataIdx)
-                        val file = File(path)
-                        if (file.exists() && file.setLastModified(epochMillis)) {
-                            MediaScannerConnection.scanFile(
-                                context,
-                                arrayOf(path),
-                                arrayOf(mimeType),
-                                null,
-                            )
-                        }
-                    }
-                }
-            }
-        }
     }
 
     private fun resolveUniqueFile(directory: File, desiredName: String): File {
@@ -550,7 +766,7 @@ class PhotoMetadataProcessor(
     }
 
     companion object {
-        const val DEFAULT_ALBUM_FOLDER = "MetaFoto"
+        private const val PRIMARY_LEGACY_VOLUME = "external_primary"
         private const val MIME_JPEG = "image/jpeg"
         private const val MIME_PNG = "image/png"
         private const val MIME_WEBP = "image/webp"

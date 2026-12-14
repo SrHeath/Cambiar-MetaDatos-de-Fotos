@@ -3,8 +3,10 @@ package com.fechafoto.app.ui.main
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.provider.Settings
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -48,7 +50,9 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.SaveAlt
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.SdStorage
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -80,6 +84,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -95,10 +100,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.fechafoto.app.model.BatchDateMode
+import com.fechafoto.app.model.DestinationFolder
 import com.fechafoto.app.model.SavePhotoResult
 import com.fechafoto.app.model.SelectedPhoto
 import com.fechafoto.app.model.SequentialStep
@@ -111,8 +120,6 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 private val spanishLocale: Locale = Locale.Builder().setLanguage("es").build()
-private val displayDateFormatter: DateTimeFormatter =
-    DateTimeFormatter.ofPattern("d MMM yyyy", spanishLocale)
 private val displayFullDateFormatter: DateTimeFormatter =
     DateTimeFormatter.ofPattern("EEE, d MMM yyyy", spanishLocale)
 private val displayTimeFormatter: DateTimeFormatter =
@@ -129,11 +136,22 @@ fun MainScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
 
     var showDatePicker by remember { mutableStateOf(false) }
     var showTimePicker by remember { mutableStateOf(false) }
     var pendingAppend by remember { mutableStateOf(false) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshEnvironment()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val singlePhotoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -165,6 +183,22 @@ fun MainScreen(
         uiState.snackbarMessage?.let { msg ->
             snackbarHostState.showSnackbar(msg)
             viewModel.consumeMessage()
+        }
+    }
+
+    val openAllFilesPermissionSettings: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val appIntent = Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:${context.packageName}"),
+            )
+            runCatching { context.startActivity(appIntent) }.onFailure {
+                runCatching {
+                    context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                }.onFailure {
+                    viewModel.showMessage("Abre Ajustes > Aplicaciones > MetaFoto para habilitar acceso a archivos.")
+                }
+            }
         }
     }
 
@@ -284,6 +318,9 @@ fun MainScreen(
                 onBatchModeChange = viewModel::updateBatchMode,
                 onSequentialStepChange = viewModel::updateSequentialStep,
                 onRenameToggle = viewModel::updateRenameWithNewDate,
+                onDestinationFolderChange = viewModel::updateDestinationFolder,
+                onStorageTargetChange = viewModel::updateSelectedStorage,
+                onRequestAllFilesAccess = openAllFilesPermissionSettings,
             )
         }
     }
@@ -313,6 +350,8 @@ fun MainScreen(
     uiState.saveResults?.let { results ->
         SaveResultsDialog(
             results = results,
+            destinationSummary = uiState.destinationSummary,
+            hasAllFilesAccess = uiState.hasAllFilesAccess,
             onOpenGallery = {
                 val firstSaved = results.firstOrNull { it.isSuccess }?.savedUri
                 val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -384,7 +423,7 @@ private fun EmptySelectionContent(
                     Spacer(modifier = Modifier.height(8.dp))
 
                     Text(
-                        text = "Crea nuevas copias con la fecha y hora que elijas para que aparezcan ese día en tu galería. Tus fotos originales permanecen intactas.",
+                        text = "Crea nuevas copias con la fecha y hora que elijas directamente en DCIM/Camera o MetaFoto (en memoria interna o Tarjeta SD). Tus fotos originales permanecen intactas.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -449,13 +488,13 @@ private fun EmptySelectionContent(
                     )
                     FeatureBullet(
                         icon = Icons.Outlined.CalendarMonth,
-                        title = "Metadatos EXIF internos",
-                        subtitle = "Fecha de captura original, digitalización y zona horaria.",
+                        title = "Metadatos EXIF y fecha del archivo",
+                        subtitle = "Fecha de captura original, zona horaria y marca de tiempo del archivo para Galería y Gestor de Archivos.",
                     )
                     FeatureBullet(
                         icon = Icons.Outlined.Folder,
-                        title = "Copia segura en Imágenes/MetaFoto",
-                        subtitle = "Sin modificar ni borrar tus fotos originales, con índice de galería actualizado.",
+                        title = "Guardado directo en Cámara o MetaFoto",
+                        subtitle = "Elige DCIM/Camera o Imágenes/MetaFoto (en memoria interna o Tarjeta SD) sin tener que moverlas después.",
                     )
                     FeatureBullet(
                         icon = Icons.Outlined.Tune,
@@ -509,7 +548,7 @@ private fun PhotoEditorContent(
     uiState: PhotoEditorUiState,
     onAddSingle: () -> Unit,
     onAddMultiple: () -> Unit,
-    onRemovePhoto: (android.net.Uri) -> Unit,
+    onRemovePhoto: (Uri) -> Unit,
     onOpenDatePicker: () -> Unit,
     onOpenTimePicker: () -> Unit,
     onQuickOffset: (daysDelta: Long, monthsDelta: Long, yearsDelta: Long, resetToNow: Boolean) -> Unit,
@@ -517,6 +556,9 @@ private fun PhotoEditorContent(
     onBatchModeChange: (BatchDateMode) -> Unit,
     onSequentialStepChange: (SequentialStep) -> Unit,
     onRenameToggle: (Boolean) -> Unit,
+    onDestinationFolderChange: (DestinationFolder) -> Unit,
+    onStorageTargetChange: (String) -> Unit,
+    onRequestAllFilesAccess: () -> Unit,
 ) {
     val computedDates = uiState.computedTargetDates
     val isBatch = uiState.selectedPhotos.size > 1
@@ -759,7 +801,7 @@ private fun PhotoEditorContent(
             }
         }
 
-        // 4. Copy options
+        // 4. Copy & destination options
         item {
             Card(
                 colors = CardDefaults.cardColors(
@@ -774,17 +816,93 @@ private fun PhotoEditorContent(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Text(
-                        text = "Opciones de la copia",
+                        text = "Destino y opciones de la copia",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                     )
+
+                    // Destination folder selector
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Carpeta de destino",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            DestinationFolder.entries.forEach { folder ->
+                                FilterChip(
+                                    selected = uiState.destinationFolder == folder,
+                                    onClick = { onDestinationFolderChange(folder) },
+                                    enabled = !uiState.isSaving,
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = if (folder == DestinationFolder.CAMERA) {
+                                                Icons.Outlined.CameraAlt
+                                            } else {
+                                                Icons.Outlined.Folder
+                                            },
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    },
+                                    label = { Text(folder.label) },
+                                )
+                            }
+                        }
+                    }
+
+                    // Storage selector (shown when an SD card / secondary volume is available)
+                    if (uiState.availableStorageTargets.size > 1) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Almacenamiento",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                uiState.availableStorageTargets.forEach { target ->
+                                    FilterChip(
+                                        selected = uiState.selectedStorageTarget?.volumeName == target.volumeName,
+                                        onClick = { onStorageTargetChange(target.volumeName) },
+                                        enabled = !uiState.isSaving,
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Outlined.SdStorage,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        },
+                                        label = { Text(target.label) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "Se guardará una copia nueva en ${uiState.destinationSummary}. Tu foto original no se altera.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    HorizontalDivider()
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                        ) {
                             Text(
                                 text = "Renombrar con la nueva fecha",
                                 style = MaterialTheme.typography.bodyMedium,
@@ -805,29 +923,66 @@ private fun PhotoEditorContent(
                         )
                     }
 
-                    HorizontalDivider()
+                    // Android 11+ optional permission for exact File Manager timestamps
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        HorizontalDivider()
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Folder,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Column {
-                            Text(
-                                text = "Destino: Imágenes / MetaFoto",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = "Se guarda una copia nueva; la foto original no se modifica.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                        if (uiState.hasAllFilesAccess) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.VerifiedUser,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = "Fecha en Gestor de Archivos activa: se sincroniza también la fecha del archivo.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        } else {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Info,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "¿Ver también la fecha en el Gestor de Archivos?",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        )
+                                        Text(
+                                            text = "Activa \"Acceso a todos los archivos\" para cambiar la fecha real del archivo (evita que muestre la hora actual).",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = onRequestAllFilesAccess,
+                                        enabled = !uiState.isSaving,
+                                    ) {
+                                        Text("Activar")
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -1249,12 +1404,15 @@ private fun PhotoTimePickerDialog(
 @Composable
 private fun SaveResultsDialog(
     results: List<SavePhotoResult>,
+    destinationSummary: String,
+    hasAllFilesAccess: Boolean,
     onOpenGallery: () -> Unit,
     onKeepEditing: () -> Unit,
     onNewSelection: () -> Unit,
 ) {
     val succeeded = results.count { it.isSuccess }
     val failed = results.size - succeeded
+    val allFileDatesSynced = results.filter { it.isSuccess }.all { it.fileTimestampSynced }
 
     AlertDialog(
         onDismissRequest = onKeepEditing,
@@ -1287,8 +1445,15 @@ private fun SaveResultsDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (succeeded > 0) {
+                    val syncSummary = if (allFileDatesSynced) {
+                        "Se actualizaron EXIF, galería y la fecha del archivo en $destinationSummary."
+                    } else if (!hasAllFilesAccess && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        "EXIF y galería actualizados en $destinationSummary. Para que el Gestor de Archivos también muestre la fecha antigua, activa \"Acceso a todos los archivos\"."
+                    } else {
+                        "EXIF y galería actualizados en $destinationSummary. El sistema o la tarjeta SD no permitió modificar la fecha del sistema de archivos."
+                    }
                     Text(
-                        text = "Las nuevas copias ya están en Imágenes / MetaFoto con su fecha EXIF y de galería actualizadas.",
+                        text = syncSummary,
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }

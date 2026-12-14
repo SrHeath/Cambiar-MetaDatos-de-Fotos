@@ -7,9 +7,11 @@ import androidx.lifecycle.viewModelScope
 import com.fechafoto.app.data.DateTimeCalculator
 import com.fechafoto.app.data.PhotoMetadataProcessor
 import com.fechafoto.app.model.BatchDateMode
+import com.fechafoto.app.model.DestinationFolder
 import com.fechafoto.app.model.SavePhotoResult
 import com.fechafoto.app.model.SelectedPhoto
 import com.fechafoto.app.model.SequentialStep
+import com.fechafoto.app.model.StorageTarget
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,6 +29,10 @@ data class PhotoEditorUiState(
     val batchMode: BatchDateMode = BatchDateMode.SAME_DATE,
     val sequentialStep: SequentialStep = SequentialStep.ONE_MINUTE,
     val renameWithNewDate: Boolean = true,
+    val destinationFolder: DestinationFolder = DestinationFolder.CAMERA,
+    val availableStorageTargets: List<StorageTarget> = emptyList(),
+    val selectedStorageVolumeName: String? = null,
+    val hasAllFilesAccess: Boolean = false,
     val isLoadingPhotos: Boolean = false,
     val isSaving: Boolean = false,
     val saveProgressCompleted: Int = 0,
@@ -34,6 +40,16 @@ data class PhotoEditorUiState(
     val saveResults: List<SavePhotoResult>? = null,
     val snackbarMessage: String? = null,
 ) {
+    val selectedStorageTarget: StorageTarget?
+        get() = availableStorageTargets.firstOrNull { it.volumeName == selectedStorageVolumeName }
+            ?: availableStorageTargets.firstOrNull()
+
+    val destinationSummary: String
+        get() {
+            val storageLabel = selectedStorageTarget?.label ?: "Almacenamiento interno"
+            return "$storageLabel · ${destinationFolder.displayPath}"
+        }
+
     val baseTargetDateTime: ZonedDateTime
         get() = ZonedDateTime.of(targetDate, targetTime, ZoneId.systemDefault())
 
@@ -76,6 +92,25 @@ class MainScreenViewModel(
 
     private val _uiState = MutableStateFlow(PhotoEditorUiState())
     val uiState: StateFlow<PhotoEditorUiState> = _uiState.asStateFlow()
+
+    init {
+        refreshEnvironment()
+    }
+
+    fun refreshEnvironment() {
+        val storages = processor.getAvailableStorageTargets()
+        val allFilesGranted = processor.hasAllFilesAccess()
+        _uiState.update { state ->
+            val validSelected = state.selectedStorageVolumeName?.takeIf { vol ->
+                storages.any { it.volumeName == vol }
+            } ?: storages.firstOrNull()?.volumeName
+            state.copy(
+                availableStorageTargets = storages,
+                selectedStorageVolumeName = validSelected,
+                hasAllFilesAccess = allFilesGranted,
+            )
+        }
+    }
 
     fun onPhotosPicked(uris: List<Uri>, append: Boolean = false) {
         if (uris.isEmpty()) return
@@ -169,12 +204,22 @@ class MainScreenViewModel(
         _uiState.update { it.copy(renameWithNewDate = enabled) }
     }
 
+    fun updateDestinationFolder(folder: DestinationFolder) {
+        _uiState.update { it.copy(destinationFolder = folder) }
+    }
+
+    fun updateSelectedStorage(volumeName: String) {
+        _uiState.update { it.copy(selectedStorageVolumeName = volumeName) }
+    }
+
     fun saveCopies() {
         val snapshot = _uiState.value
         if (snapshot.selectedPhotos.isEmpty() || snapshot.isSaving) return
 
         val photos = snapshot.selectedPhotos
         val targets = snapshot.computedTargetDates
+        val destinationFolder = snapshot.destinationFolder
+        val storageTarget = snapshot.selectedStorageTarget
 
         viewModelScope.launch {
             _uiState.update {
@@ -190,6 +235,8 @@ class MainScreenViewModel(
                 photos = photos,
                 targetDates = targets,
                 renameWithNewDate = snapshot.renameWithNewDate,
+                destinationFolder = destinationFolder,
+                storageTarget = storageTarget,
                 onProgress = { completed, total ->
                     _uiState.update { state ->
                         state.copy(
