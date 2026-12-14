@@ -11,9 +11,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.storage.StorageManager
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.exifinterface.media.ExifInterface
+import com.fechafoto.app.model.CustomDestinationFolder
 import com.fechafoto.app.model.DestinationFolder
 import com.fechafoto.app.model.SavePhotoResult
 import com.fechafoto.app.model.SelectedPhoto
@@ -186,11 +188,53 @@ class PhotoMetadataProcessor(
         )
     }
 
+    fun describeCustomTreeUri(treeUri: Uri): CustomDestinationFolder {
+        val treeDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+        val parsed = if (treeUri.authority == EXTERNAL_STORAGE_AUTHORITY) {
+            StorageTreeParser.parseExternalStorageTreeId(treeDocId)
+        } else {
+            null
+        }
+
+        if (parsed != null) {
+            val friendlyStorage = if (parsed.isPrimary) {
+                "Almacenamiento interno"
+            } else {
+                getAvailableStorageTargets()
+                    .firstOrNull { it.volumeName.equals(parsed.volumeId, ignoreCase = true) }
+                    ?.label
+                    ?: "Tarjeta SD"
+            }
+            val displayPath = if (parsed.relativePath.isEmpty()) {
+                friendlyStorage
+            } else {
+                "$friendlyStorage / ${parsed.relativePath.replace("/", " / ")}"
+            }
+            return CustomDestinationFolder(
+                treeUri = treeUri,
+                displayPath = displayPath,
+                volumeId = parsed.volumeId,
+                relativePath = parsed.relativePath,
+            )
+        }
+
+        val fallbackName = runCatching {
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId ?: "")
+            queryDisplayName(docUri)
+        }.getOrNull() ?: treeUri.lastPathSegment ?: "Carpeta elegida"
+
+        return CustomDestinationFolder(
+            treeUri = treeUri,
+            displayPath = fallbackName,
+        )
+    }
+
     suspend fun saveCopiesWithNewDate(
         photos: List<SelectedPhoto>,
         targetDates: List<ZonedDateTime>,
         renameWithNewDate: Boolean,
         destinationFolder: DestinationFolder = DestinationFolder.METAFOTO,
+        customDestination: CustomDestinationFolder? = null,
         storageTarget: StorageTarget? = null,
         onProgress: (completed: Int, total: Int) -> Unit = { _, _ -> },
     ): List<SavePhotoResult> = withContext(Dispatchers.IO) {
@@ -207,6 +251,7 @@ class PhotoMetadataProcessor(
                 targetDateTime = targetDate,
                 renameWithNewDate = renameWithNewDate,
                 destinationFolder = destinationFolder,
+                customDestination = customDestination,
                 storageTarget = resolvedStorage,
                 index = index,
                 totalCount = total,
@@ -223,6 +268,7 @@ class PhotoMetadataProcessor(
         targetDateTime: ZonedDateTime,
         renameWithNewDate: Boolean,
         destinationFolder: DestinationFolder,
+        customDestination: CustomDestinationFolder?,
         storageTarget: StorageTarget,
         index: Int,
         totalCount: Int,
@@ -277,14 +323,24 @@ class PhotoMetadataProcessor(
                 totalCount = totalCount,
             )
 
-            val savedOutput = saveFileToDestination(
-                sourceFile = finalTempFile,
-                fileName = outputFileName,
-                mimeType = outputMimeType,
-                destinationFolder = destinationFolder,
-                storageTarget = storageTarget,
-                epochMillis = epochMillis,
-            )
+            val savedOutput = if (destinationFolder == DestinationFolder.CUSTOM && customDestination != null) {
+                saveToCustomFolder(
+                    sourceFile = finalTempFile,
+                    fileName = outputFileName,
+                    mimeType = outputMimeType,
+                    customDestination = customDestination,
+                    epochMillis = epochMillis,
+                )
+            } else {
+                saveFileToDestination(
+                    sourceFile = finalTempFile,
+                    fileName = outputFileName,
+                    mimeType = outputMimeType,
+                    destinationFolder = destinationFolder,
+                    storageTarget = storageTarget,
+                    epochMillis = epochMillis,
+                )
+            }
 
             SavePhotoResult(
                 sourceUri = photo.uri,
@@ -362,6 +418,102 @@ class PhotoMetadataProcessor(
         throw IOException("No se pudo guardar en la ubicación seleccionada.")
     }
 
+    private fun resolveCustomDirectory(customDestination: CustomDestinationFolder): File? {
+        val volumeId = customDestination.volumeId ?: return null
+        val relativePath = customDestination.relativePath ?: return null
+
+        val rootDir = if (volumeId.equals("primary", ignoreCase = true)) {
+            getAvailableStorageTargets().firstOrNull { !it.isRemovable }?.rootDirectory
+                ?: @Suppress("DEPRECATION") Environment.getExternalStorageDirectory()
+        } else {
+            getAvailableStorageTargets()
+                .firstOrNull { it.volumeName.equals(volumeId, ignoreCase = true) }
+                ?.rootDirectory
+                ?: File("/storage/$volumeId").takeIf { it.exists() }
+        } ?: return null
+
+        return if (relativePath.isEmpty()) rootDir else File(rootDir, relativePath)
+    }
+
+    private fun saveToCustomFolder(
+        sourceFile: File,
+        fileName: String,
+        mimeType: String,
+        customDestination: CustomDestinationFolder,
+        epochMillis: Long,
+    ): SavedFileOutcome {
+        val resolvedDir = resolveCustomDirectory(customDestination)
+        val canTryDirectFileWrite = (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager())
+
+        // Try direct file write first when permitted so mtime updates reliably for File Managers too
+        if (canTryDirectFileWrite && resolvedDir != null) {
+            val directOutcome = runCatching {
+                saveDirectToDirectory(
+                    sourceFile = sourceFile,
+                    fileName = fileName,
+                    mimeType = mimeType,
+                    targetDir = resolvedDir,
+                    epochMillis = epochMillis,
+                )
+            }.getOrNull()
+            if (directOutcome != null) {
+                return directOutcome
+            }
+        }
+
+        // Fallback to Storage Access Framework (works on any picked folder without special permissions)
+        val treeDocId = DocumentsContract.getTreeDocumentId(customDestination.treeUri)
+        val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(customDestination.treeUri, treeDocId)
+        val createdDocUri = DocumentsContract.createDocument(
+            contentResolver,
+            parentDocUri,
+            mimeType,
+            fileName,
+        ) ?: throw IOException("No se pudo crear el archivo en la carpeta elegida.")
+
+        try {
+            val outStream = contentResolver.openOutputStream(createdDocUri)
+                ?: throw IOException("No se pudo escribir en la carpeta elegida.")
+            outStream.use { out ->
+                sourceFile.inputStream().use { input ->
+                    input.copyTo(out)
+                }
+                out.flush()
+            }
+
+            val actualName = queryDisplayName(createdDocUri) ?: fileName
+            var mtimeSynced = false
+            var scannedUri: Uri? = null
+
+            if (resolvedDir != null) {
+                val createdFile = File(resolvedDir, actualName)
+                if (createdFile.exists()) {
+                    mtimeSynced = applyFileLastModified(createdFile, epochMillis)
+                    scannedUri = scanFileBlocking(createdFile.absolutePath, mimeType)
+                    if (scannedUri != null) {
+                        runCatching {
+                            val updateValues = ContentValues().apply {
+                                put(MediaStore.Images.Media.DATE_TAKEN, epochMillis)
+                                put(MediaStore.Images.Media.DATE_MODIFIED, epochMillis / 1000L)
+                            }
+                            contentResolver.update(scannedUri, updateValues, null, null)
+                        }
+                    }
+                }
+            }
+
+            return SavedFileOutcome(
+                uri = scannedUri ?: createdDocUri,
+                finalFileName = actualName,
+                fileTimestampSynced = mtimeSynced,
+            )
+        } catch (e: Exception) {
+            runCatching { DocumentsContract.deleteDocument(contentResolver, createdDocUri) }
+            throw e
+        }
+    }
+
     private fun saveViaDirectFile(
         sourceFile: File,
         fileName: String,
@@ -370,9 +522,24 @@ class PhotoMetadataProcessor(
         relativePath: String,
         epochMillis: Long,
     ): SavedFileOutcome {
-        val targetDir = File(rootDirectory, relativePath)
+        return saveDirectToDirectory(
+            sourceFile = sourceFile,
+            fileName = fileName,
+            mimeType = mimeType,
+            targetDir = File(rootDirectory, relativePath),
+            epochMillis = epochMillis,
+        )
+    }
+
+    private fun saveDirectToDirectory(
+        sourceFile: File,
+        fileName: String,
+        mimeType: String,
+        targetDir: File,
+        epochMillis: Long,
+    ): SavedFileOutcome {
         if (!targetDir.exists() && !targetDir.mkdirs()) {
-            throw IOException("No se pudo crear la carpeta $relativePath.")
+            throw IOException("No se pudo crear la carpeta ${targetDir.name}.")
         }
 
         val destFile = resolveUniqueFile(targetDir, fileName)
@@ -767,6 +934,7 @@ class PhotoMetadataProcessor(
 
     companion object {
         private const val PRIMARY_LEGACY_VOLUME = "external_primary"
+        private const val EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents"
         private const val MIME_JPEG = "image/jpeg"
         private const val MIME_PNG = "image/png"
         private const val MIME_WEBP = "image/webp"

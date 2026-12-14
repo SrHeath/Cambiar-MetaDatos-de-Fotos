@@ -42,6 +42,7 @@ import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Folder
@@ -166,6 +167,20 @@ fun MainScreen(
     ) { uris ->
         if (uris.isNotEmpty()) {
             viewModel.onPhotosPicked(uris, append = pendingAppend)
+        }
+    }
+
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+            }
+            viewModel.onCustomFolderPicked(treeUri)
         }
     }
 
@@ -318,7 +333,16 @@ fun MainScreen(
                 onBatchModeChange = viewModel::updateBatchMode,
                 onSequentialStepChange = viewModel::updateSequentialStep,
                 onRenameToggle = viewModel::updateRenameWithNewDate,
-                onDestinationFolderChange = viewModel::updateDestinationFolder,
+                onDestinationFolderChange = { folder ->
+                    if (folder == DestinationFolder.CUSTOM) {
+                        folderPicker.launch(uiState.customDestination?.treeUri)
+                    } else {
+                        viewModel.updateDestinationFolder(folder)
+                    }
+                },
+                onPickCustomFolder = {
+                    folderPicker.launch(uiState.customDestination?.treeUri)
+                },
                 onStorageTargetChange = viewModel::updateSelectedStorage,
                 onRequestAllFilesAccess = openAllFilesPermissionSettings,
             )
@@ -423,7 +447,7 @@ private fun EmptySelectionContent(
                     Spacer(modifier = Modifier.height(8.dp))
 
                     Text(
-                        text = "Crea nuevas copias con la fecha y hora que elijas directamente en DCIM/Camera o MetaFoto (en memoria interna o Tarjeta SD). Tus fotos originales permanecen intactas.",
+                        text = "Crea nuevas copias con la fecha y hora que elijas en MetaFoto (por defecto) o en la carpeta que tú escojas. Tus fotos originales permanecen intactas.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -493,8 +517,8 @@ private fun EmptySelectionContent(
                     )
                     FeatureBullet(
                         icon = Icons.Outlined.Folder,
-                        title = "Guardado directo en Cámara o MetaFoto",
-                        subtitle = "Elige DCIM/Camera o Imágenes/MetaFoto (en memoria interna o Tarjeta SD) sin tener que moverlas después.",
+                        title = "Tú eliges dónde guardar",
+                        subtitle = "Por defecto guarda en Imágenes/MetaFoto, o puedes elegir Cámara (DCIM) o cualquier carpeta de tu celular o Tarjeta SD.",
                     )
                     FeatureBullet(
                         icon = Icons.Outlined.Tune,
@@ -557,6 +581,7 @@ private fun PhotoEditorContent(
     onSequentialStepChange: (SequentialStep) -> Unit,
     onRenameToggle: (Boolean) -> Unit,
     onDestinationFolderChange: (DestinationFolder) -> Unit,
+    onPickCustomFolder: () -> Unit,
     onStorageTargetChange: (String) -> Unit,
     onRequestAllFilesAccess: () -> Unit,
 ) {
@@ -833,29 +858,59 @@ private fun PhotoEditorContent(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             DestinationFolder.entries.forEach { folder ->
+                                val isSelected = uiState.destinationFolder == folder
+                                val chipLabel = if (folder == DestinationFolder.CUSTOM && uiState.customDestination != null) {
+                                    "Otra carpeta"
+                                } else {
+                                    folder.label
+                                }
                                 FilterChip(
-                                    selected = uiState.destinationFolder == folder,
+                                    selected = isSelected,
                                     onClick = { onDestinationFolderChange(folder) },
                                     enabled = !uiState.isSaving,
                                     leadingIcon = {
                                         Icon(
-                                            imageVector = if (folder == DestinationFolder.CAMERA) {
-                                                Icons.Outlined.CameraAlt
-                                            } else {
-                                                Icons.Outlined.Folder
+                                            imageVector = when (folder) {
+                                                DestinationFolder.CAMERA -> Icons.Outlined.CameraAlt
+                                                DestinationFolder.CUSTOM -> Icons.Outlined.CreateNewFolder
+                                                DestinationFolder.METAFOTO -> Icons.Outlined.Folder
                                             },
                                             contentDescription = null,
                                             modifier = Modifier.size(16.dp),
                                         )
                                     },
-                                    label = { Text(folder.label) },
+                                    label = { Text(chipLabel) },
                                 )
+                            }
+                        }
+
+                        if (uiState.destinationFolder == DestinationFolder.CUSTOM && uiState.customDestination != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = uiState.customDestination.displayPath,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                TextButton(
+                                    onClick = onPickCustomFolder,
+                                    enabled = !uiState.isSaving,
+                                ) {
+                                    Text("Cambiar")
+                                }
                             }
                         }
                     }
 
-                    // Storage selector (shown when an SD card / secondary volume is available)
-                    if (uiState.availableStorageTargets.size > 1) {
+                    // Storage selector (shown for preset folders when an SD card / secondary volume is available)
+                    if (uiState.destinationFolder != DestinationFolder.CUSTOM && uiState.availableStorageTargets.size > 1) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
                                 text = "Almacenamiento",

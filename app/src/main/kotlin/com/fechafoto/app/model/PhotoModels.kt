@@ -21,7 +21,7 @@ enum class DestinationFolder(
     val displayPath: String,
 ) {
     METAFOTO(
-        label = "MetaFoto",
+        label = "MetaFoto (por defecto)",
         relativePath = "${Environment.DIRECTORY_PICTURES}/MetaFoto",
         displayPath = "Imágenes / MetaFoto",
     ),
@@ -30,7 +30,19 @@ enum class DestinationFolder(
         relativePath = "${Environment.DIRECTORY_DCIM}/Camera",
         displayPath = "DCIM / Camera",
     ),
+    CUSTOM(
+        label = "Elegir carpeta…",
+        relativePath = "",
+        displayPath = "Carpeta personalizada",
+    ),
 }
+
+data class CustomDestinationFolder(
+    val treeUri: Uri,
+    val displayPath: String,
+    val volumeId: String? = null,
+    val relativePath: String? = null,
+)
 
 data class StorageTarget(
     val volumeName: String,

@@ -23,7 +23,7 @@ Cuando tomas una foto con el celular, el archivo guarda internamente cuándo fue
 ## Características principales
 
 - **Edición individual y en lote:** selecciona **1 foto** o **hasta 50 fotos a la vez** desde el selector nativo de Android, con vista previa de la fecha final que recibirá cada imagen.
-- **Copias seguras (originales intactas):** tus fotos originales nunca se modifican ni se eliminan. Puedes guardar directamente en **`DCIM / Camera`** o **`Imágenes / MetaFoto`**, tanto en **Almacenamiento interno** como en **Tarjeta SD** (si tu celular tiene una).
+- **Tú eliges dónde guardar (por defecto `Imágenes / MetaFoto`):** tus fotos originales nunca se modifican ni se eliminan. Por defecto guarda en **`Imágenes / MetaFoto`**, y puedes cambiar fácilmente a **`Cámara (DCIM)`** o pulsar **`Elegir carpeta…`** para escoger cualquier carpeta de tu almacenamiento interno o Tarjeta SD.
 - **Fecha también en el Gestor de Archivos:** permiso opcional *"Acceso a todos los archivos"* (Android 11+) para actualizar también la fecha física del archivo (`lastModified`) y evitar que el Gestor de Archivos muestre la hora actual.
 - **Fecha y hora exactas:** selector de calendario y reloj en formato 24 horas, además de botones de ajuste rápido (`-1 día`, `-1 semana`, `-1 mes`, `-1 año`, `Hoy`, `Usar fecha original`).
 - **3 modos para lotes (cuando eliges varias fotos):**
@@ -46,7 +46,7 @@ Para que cualquier galería de Android reconozca la nueva fecha tanto en la **vi
 ## Descarga e instalación (Android 8.0 o superior)
 
 1. Ve a la sección de [**Releases**](https://github.com/SrHeath/Cambiar-MetaDatos-de-Fotos/releases/latest).
-2. Descarga el archivo **`MetaFoto-v1.1.0.apk`** en tu teléfono Android.
+2. Descarga el archivo **`MetaFoto-v1.2.0.apk`** en tu teléfono Android.
 3. Abre el archivo descargado y confirma la instalación (si es la primera vez que instalas un APK fuera de Play Store, Android te pedirá habilitar *"Instalar aplicaciones desconocidas"* para tu navegador o gestor de archivos).
 4. Abre **MetaFoto**, elige 1 foto o varias, selecciona la nueva fecha y hora, y pulsa **Guardar nueva copia en galería**.
 

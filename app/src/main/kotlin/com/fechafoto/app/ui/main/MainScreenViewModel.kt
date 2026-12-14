@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.fechafoto.app.data.DateTimeCalculator
 import com.fechafoto.app.data.PhotoMetadataProcessor
 import com.fechafoto.app.model.BatchDateMode
+import com.fechafoto.app.model.CustomDestinationFolder
 import com.fechafoto.app.model.DestinationFolder
 import com.fechafoto.app.model.SavePhotoResult
 import com.fechafoto.app.model.SelectedPhoto
@@ -29,7 +30,8 @@ data class PhotoEditorUiState(
     val batchMode: BatchDateMode = BatchDateMode.SAME_DATE,
     val sequentialStep: SequentialStep = SequentialStep.ONE_MINUTE,
     val renameWithNewDate: Boolean = true,
-    val destinationFolder: DestinationFolder = DestinationFolder.CAMERA,
+    val destinationFolder: DestinationFolder = DestinationFolder.METAFOTO,
+    val customDestination: CustomDestinationFolder? = null,
     val availableStorageTargets: List<StorageTarget> = emptyList(),
     val selectedStorageVolumeName: String? = null,
     val hasAllFilesAccess: Boolean = false,
@@ -46,6 +48,9 @@ data class PhotoEditorUiState(
 
     val destinationSummary: String
         get() {
+            if (destinationFolder == DestinationFolder.CUSTOM && customDestination != null) {
+                return customDestination.displayPath
+            }
             val storageLabel = selectedStorageTarget?.label ?: "Almacenamiento interno"
             return "$storageLabel · ${destinationFolder.displayPath}"
         }
@@ -208,6 +213,16 @@ class MainScreenViewModel(
         _uiState.update { it.copy(destinationFolder = folder) }
     }
 
+    fun onCustomFolderPicked(treeUri: Uri) {
+        val described = processor.describeCustomTreeUri(treeUri)
+        _uiState.update {
+            it.copy(
+                destinationFolder = DestinationFolder.CUSTOM,
+                customDestination = described,
+            )
+        }
+    }
+
     fun updateSelectedStorage(volumeName: String) {
         _uiState.update { it.copy(selectedStorageVolumeName = volumeName) }
     }
@@ -219,6 +234,7 @@ class MainScreenViewModel(
         val photos = snapshot.selectedPhotos
         val targets = snapshot.computedTargetDates
         val destinationFolder = snapshot.destinationFolder
+        val customDestination = snapshot.customDestination
         val storageTarget = snapshot.selectedStorageTarget
 
         viewModelScope.launch {
@@ -236,6 +252,7 @@ class MainScreenViewModel(
                 targetDates = targets,
                 renameWithNewDate = snapshot.renameWithNewDate,
                 destinationFolder = destinationFolder,
+                customDestination = customDestination,
                 storageTarget = storageTarget,
                 onProgress = { completed, total ->
                     _uiState.update { state ->
